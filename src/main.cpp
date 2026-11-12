@@ -5,7 +5,11 @@
 #define AIR_NODE
 
 #ifdef AIR_NODE
+#include "TinyGPS++.h"
+
 #define GPS_BAUDRATE 115200
+
+TinyGPSPlus gps;
 #endif
 
 SX1262 radio = new Module(LORA_NSS, LORA_DIO1, LORA_RST, LORA_BUSY);
@@ -119,49 +123,24 @@ void setup()
 
 #ifdef AIR_NODE
 void handle_GPS(){
-  static char gps_buffer[128];
-  static uint8_t index = 0;
   if(Serial1.available()){
     while(Serial1.available() > 0){
-      char c = Serial1.read();
-      Serial.print(c);
-      gps_buffer[index++] = c;
-
-      if(c == '\n'){
-        gps_buffer[index-1] = '\0';
-        gps_buffer[index] = '\0';
-
-        // Split the incomming data at the commas.
-        char * data[20];
-        int i = 0;
-        data[i] = strtok(gps_buffer, ",");
-        while (data[i] != NULL && i < 20) {
-          data[++i] = strtok(NULL, ",");
-        }
-
-        // Recommended Minimum Specific GPS/Transit Data (GNRMC) sentence
-        if (data[0] != NULL && strcmp(data[0], "$GNRMC") == 0){
-          // Get lat long data from the GNRMC sentence
-          if (data[3] != NULL && data[5] != NULL){
-            float lat = atof(data[3]);
-            float lon = atof(data[5]);
-
-            Serial.print("[GPS] Latitude: ");
-            Serial.print(data[3]);
-            Serial.print(" ");
-            Serial.println(data[4]);
-
-            Serial.print("[GPS] Longitude: ");
-            Serial.print(data[5]);
-            Serial.print(" ");
-            Serial.println(data[6]);
-          }
-        }
-
-
-        index = 0;
-      }
+      gps.encode(Serial1.read());
     }
+  }
+  if(gps.location.isUpdated()){
+    Serial.print("[GPS] Latitude: ");
+    Serial.println(gps.location.lat(), 6);
+    Serial.print("[GPS] Longitude: ");
+    Serial.println(gps.location.lng(), 6);
+    Serial.print("[GPS] Altitude: ");
+    Serial.println(gps.altitude.meters());
+    Serial.print("[GPS] Speed: ");
+    Serial.println(gps.speed.kmph());
+    Serial.print("[GPS] Satellites: ");
+    Serial.println(gps.satellites.value());
+    Serial.print("[GPS] HDOP: ");
+    Serial.println(gps.hdop.hdop());
   }
 }
 #endif
@@ -174,7 +153,21 @@ void loop()
   handle_GPS();
 #endif
 
-  // check if the flag is set
+  // check if a packet was sent.
+  if (ISR_TX)
+  {
+    // reset flag.
+    FLAG_TX = false;
+
+    // finish the transmission process.
+    radio.finishTransmit();
+
+    // Retourne à l'écoute après l'envoi d'un paquet.
+    int state = radio.startReceive();
+    if (state != RADIOLIB_ERR_NONE) Serial.println(F("[SX1262] Failed to start receiving"));
+  }
+
+  // check if a packet was received.
   if (FLAG_RX)
   {
     // reset flag
