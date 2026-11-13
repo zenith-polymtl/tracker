@@ -2,7 +2,8 @@
 #include <SPI.h>
 #include <RadioLib.h>
 
-#define AIR_NODE
+#include "definitions.h"
+#include "GPS.h"
 
 #ifdef AIR_NODE
 #include "TinyGPS++.h"
@@ -18,15 +19,18 @@ SX1262 radio = new Module(LORA_NSS, LORA_DIO1, LORA_RST, LORA_BUSY);
 volatile bool FLAG_RX = false;
 volatile bool FLAG_TX = false;
 
-void ISR_TX(void)
-{
-  // we got a packet, set the flag
-  FLAG_RX = true;
-}
+int transmission_state = RADIOLIB_ERR_NONE;
+bool transmission_active = false;
 
 void ISR_RX(void)
 {
-  // we sent a packet, set the flag
+  // we got a packet, set the receive flag
+  FLAG_RX = true;
+}
+
+void ISR_TX(void)
+{
+  // we sent a packet, set the transmit flag
   FLAG_TX = true;
 }
 
@@ -43,6 +47,7 @@ void setup()
   delay(100);
   pinMode(GNSS_RST, OUTPUT);
   digitalWrite(GNSS_RST, HIGH);
+  pinMode(USER_BUTTON, INPUT_PULLUP);
 #endif
 
   /*
@@ -50,7 +55,7 @@ void setup()
   */
   Serial.begin(115200);
 
-  while (!Serial)
+  while (!Serial && millis() < 5000)
   {
   }
   Serial.println("\n==============================");
@@ -66,7 +71,11 @@ void setup()
   /*
     SPI Initialization
   */
+#if defined(ARDUINO_ARCH_SAMD)
+  SPI.begin();
+#else
   SPI.begin(LORA_SCK, LORA_MISO, LORA_MOSI, LORA_NSS);
+#endif
 
   /*
     Radio Initialization
@@ -79,7 +88,7 @@ void setup()
   config.spreadingFactor = 9;
   config.codingRate = 5;
   config.syncWord = RADIOLIB_LORA_SYNC_WORD_PRIVATE;
-  config.power = 5;
+  config.power = 15;
   config.preambleLength = 12;
 
   // Must be before begin().
@@ -97,8 +106,20 @@ void setup()
     }
   }
 
-  // Le module Heltec Wireless Tracker V2 est équipé d'un RF Switch.
+  state = radio.setTCXO(1.8, 3840);
+  if (state != RADIOLIB_ERR_NONE) {
+    Serial.print(F("[SX1262] Failed to configure TCXO, code "));
+    Serial.println(state);
+    while (true)
+    {
+      delay(10);
+    }
+  }
+
+#if defined(ARDUINO_ARCH_ESP32)
+  // The Heltec Wireless Tracker uses DIO2 to control its RF switch.
   radio.setDio2AsRfSwitch(true);
+#endif
   
   radio.explicitHeader();
   radio.setPacketReceivedAction(ISR_RX);
@@ -122,25 +143,46 @@ void setup()
 }
 
 #ifdef AIR_NODE
+bool sendGpsPacket() {
+  if (transmission_active) {
+    return false;
+  }
+
+  GpsPacket p = buildPacket(gps);
+  printGPSData(p);
+
+  transmission_state = radio.startTransmit((uint8_t*)&p, sizeof(p));
+  if (transmission_state != RADIOLIB_ERR_NONE) {
+    Serial.print(F("[SX1262] Failed to start transmit, code "));
+    Serial.println(transmission_state);
+    return false;
+  }
+
+  transmission_active = true;
+  return true;
+}
+
 void handle_GPS(){
+  static bool buttonWasPressed = false;
+  static unsigned long lastButtonChange = 0;
+
+  // Envoie des données GPS à la librairie TinyGPS++ pour décodage.
   if(Serial1.available()){
     while(Serial1.available() > 0){
-      gps.encode(Serial1.read());
+      char c = Serial1.read();
+      //Serial.print(c);
+      gps.encode(c);
     }
   }
-  if(gps.location.isUpdated()){
-    Serial.print("[GPS] Latitude: ");
-    Serial.println(gps.location.lat(), 6);
-    Serial.print("[GPS] Longitude: ");
-    Serial.println(gps.location.lng(), 6);
-    Serial.print("[GPS] Altitude: ");
-    Serial.println(gps.altitude.meters());
-    Serial.print("[GPS] Speed: ");
-    Serial.println(gps.speed.kmph());
-    Serial.print("[GPS] Satellites: ");
-    Serial.println(gps.satellites.value());
-    Serial.print("[GPS] HDOP: ");
-    Serial.println(gps.hdop.hdop());
+
+  bool buttonPressed = digitalRead(USER_BUTTON) == LOW;
+  if (buttonPressed != buttonWasPressed &&
+      millis() - lastButtonChange >= 50) {
+    lastButtonChange = millis();
+    buttonWasPressed = buttonPressed;
+    if (buttonPressed) {
+      sendGpsPacket();
+    }
   }
 }
 #endif
@@ -154,13 +196,19 @@ void loop()
 #endif
 
   // check if a packet was sent.
-  if (ISR_TX)
+  if (FLAG_TX)
   {
     // reset flag.
     FLAG_TX = false;
 
+    if (transmission_state != RADIOLIB_ERR_NONE) {
+      Serial.print(F("[SX1262] Failed to transmit packet, code "));
+      Serial.println(transmission_state);
+    } 
+
     // finish the transmission process.
     radio.finishTransmit();
+    transmission_active = false;
 
     // Retourne à l'écoute après l'envoi d'un paquet.
     int state = radio.startReceive();
@@ -173,25 +221,15 @@ void loop()
     // reset flag
     FLAG_RX = false;
 
-    // you can read received data as an Arduino String
-    String str;
-    int state = radio.readData(str);
+    // GPS data 
+    size_t n = radio.getPacketLength();
+    GpsPacket p;
+    int state = radio.readData((uint8_t*)&p, sizeof(p));
 
-    // you can also read received data as byte array
-    /*
-      byte byteArr[8];
-      int numBytes = radio.getPacketLength();
-      int state = radio.readData(byteArr, numBytes);
-    */
-
-    if (state == RADIOLIB_ERR_NONE)
+    if (state == RADIOLIB_ERR_NONE && n == sizeof(p))
     {
       // packet was successfully received
       Serial.println(F("[SX1262] Received packet!"));
-
-      // print data of the packet
-      Serial.print(F("[SX1262] Data:\t\t"));
-      Serial.println(str);
 
       // print RSSI (Received Signal Strength Indicator)
       Serial.print(F("[SX1262] RSSI:\t\t"));
@@ -207,6 +245,10 @@ void loop()
       Serial.print(F("[SX1262] Frequency error:\t"));
       Serial.print(radio.getFrequencyError());
       Serial.println(F(" Hz"));
+
+      // print packet data
+      printGPSData(p);
+
     }
     else if (state == RADIOLIB_ERR_CRC_MISMATCH)
     {
