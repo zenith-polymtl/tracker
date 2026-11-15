@@ -24,6 +24,4 @@ struct GpsPacket {
 };
 #pragma pack(pop)           // 27 bytes
 
-
-
 #endif

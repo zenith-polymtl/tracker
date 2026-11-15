@@ -53,21 +53,18 @@ GpsPacket buildPacket(TinyGPSPlus gps) {
   return p;
 }
 
-void printGPSData(const GpsPacket& gpsData){
-  Serial.print("Epoch: ");
-  Serial.println(gpsData.epoch);
-  Serial.print("Satellites: ");
-  Serial.println(gpsData.sats);
-  Serial.print("HDOP: ");
-  Serial.println(gpsData.hdop_x100 / 100.0f, 2);
-  Serial.print("Latitude: ");
-  Serial.println(gpsData.lat_e7 / 10000000.0f, 6);
-  Serial.print("Longitude: ");
-  Serial.println(gpsData.lon_e7 / 10000000.0f, 6);
-  Serial.print("Altitude: ");
-  Serial.println(gpsData.alt_cm / 100.0f, 2);
-  Serial.print("Speed: ");
-  Serial.println(gpsData.speed_cms / 100.0f, 2);
-  Serial.print("Course: ");
-  Serial.println(gpsData.course_cdeg / 100.0f, 2);
+void printGPSData(const GpsPacket& g) {
+  Serial.print("Epoch: ");  Serial.print(g.epoch);
+  Serial.print("  Sats: "); Serial.println(g.sats);
+
+  Serial.print("HDOP: ");   Serial.print(g.hdop_x100 / 100.0f, 2);
+  Serial.print("  Alt: ");  Serial.print(g.alt_cm / 100.0f, 1);
+  Serial.println(" m");
+
+  Serial.print("Lat: ");    Serial.print(g.lat_e7 / 1e7, 6);
+  Serial.print("  Lon: ");  Serial.println(g.lon_e7 / 1e7, 6);
+
+  Serial.print("Speed: ");  Serial.print(g.speed_cms / 100.0f, 2);
+  Serial.print(" m/s  Course: "); Serial.print(g.course_cdeg / 100.0f, 1);
+  Serial.println(" deg");
 }
