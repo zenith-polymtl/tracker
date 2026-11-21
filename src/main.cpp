@@ -10,10 +10,21 @@
 #define LED_ON HIGH
 #define LED_OFF LOW
 
+#ifdef HELTEC
+#include "heltec_def.h"
+
+#include <TFT_eSPI.h>
+
+#define TFT_USE
+
+TFT_eSPI tft;
+
+#endif
+
 /*
   ================== HELPER FUNCTIONS ==================
 */
-// Prints "<label>OK" or "<label>FAILED (code N)" and halts on failure
+// Prints "<label>OK" or "<label>FAILED (code N)"
 static void checkStep(const char *label, int state)
 {
   Serial.print(label);
@@ -57,6 +68,12 @@ static void ledUpdate()
 #define GPS_BAUDRATE 115200
 
 TinyGPSPlus gps;
+
+#define LONG_PRESS_MS     1000UL    // hold time for mode switch
+#define AUTO_INTERVAL_MS  5000UL   // period between packets in auto mode
+
+bool autoMode = false;              // false = manual, true = automatic
+uint32_t lastAutoTx = 0;
 #endif
 
 /*
@@ -77,6 +94,138 @@ void ISR_DIO1(void)
 {
   FLAG_IRQ = true;
 }
+
+/*
+  ================== TFT DISPLAY ==================
+*/
+#if defined(TFT_USE) && defined(AIR_NODE)
+#include <stdarg.h>
+
+static uint32_t txCount = 0, rxCount = 0;
+static uint32_t lastTxSeq = 0;
+static float lastRssi = 0, lastSnr = 0;
+static bool hasRx = false;
+static uint32_t lastRxMs = 0;
+
+#define TFT_COLS 26
+#define TFT_ROW_H 8
+
+// Draw one line of text, padded to the full width so old text is overwritten
+static void tftLine(int row, uint16_t fg, const char *fmt, ...)
+{
+  char buf[40];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+
+  size_t n = strlen(buf);
+  if (n > TFT_COLS)
+    n = TFT_COLS;
+  while (n < TFT_COLS)
+    buf[n++] = ' ';
+  buf[TFT_COLS] = '\0';
+
+  tft.setTextColor(fg, TFT_BLACK);
+  tft.drawString(buf, 0, row * TFT_ROW_H, 1);
+}
+
+static void tftInitScreen()
+{
+  tft.setTextWrap(false);
+  tft.fillScreen(TFT_BLACK);
+}
+
+static void tftUpdate()
+{
+  static uint32_t last = 0;
+  if (millis() - last < 500)
+    return;
+  last = millis();
+
+  const uint32_t MAX_AGE = 3000; // ms before a value is considered stale
+
+  bool locOk = gps.location.isValid() && gps.location.age() < MAX_AGE;
+  bool altOk = gps.altitude.isValid() && gps.altitude.age() < MAX_AGE;
+  bool spdOk = gps.speed.isValid() && gps.speed.age() < MAX_AGE;
+  bool crsOk = gps.course.isValid() && gps.course.age() < MAX_AGE;
+  bool timeOk = gps.time.isValid() && gps.date.isValid() && gps.date.year() >= 2024;
+
+  // Row 0: fix status, satellites, HDOP
+  uint16_t fixColor = locOk ? TFT_GREEN : TFT_RED;
+  int sats = gps.satellites.isValid() ? gps.satellites.value() : 0;
+  if (gps.hdop.isValid() && gps.hdop.value() > 0)
+    tftLine(0, fixColor, "%s Sat:%2d HDOP:%.1f", locOk ? "FIX" : "NO FIX", sats, gps.hdop.hdop());
+  else
+    tftLine(0, fixColor, "%s Sat:%2d HDOP:--", locOk ? "FIX" : "NO FIX", sats);
+
+  // Rows 1-2: position
+  if (locOk)
+  {
+    tftLine(1, TFT_WHITE, "Lat %11.6f", gps.location.lat());
+    tftLine(2, TFT_WHITE, "Lon %11.6f", gps.location.lng());
+  }
+  else
+  {
+    tftLine(1, TFT_DARKGREY, "Lat --");
+    tftLine(2, TFT_DARKGREY, "Lon --");
+  }
+
+  // Row 3: altitude
+  if (altOk)
+    tftLine(3, TFT_WHITE, "Alt %.1f m", gps.altitude.meters());
+  else
+    tftLine(3, TFT_DARKGREY, "Alt --");
+
+  // Row 4: speed and course
+  char spd[16] = "--", crs[12] = "--";
+  if (spdOk)
+    snprintf(spd, sizeof(spd), "%.1f m/s", gps.speed.mps());
+  if (crsOk)
+    snprintf(crs, sizeof(crs), "%.0f", gps.course.deg());
+  tftLine(4, TFT_WHITE, "Spd %s Crs %s", spd, crs);
+
+  // Row 5: UTC date and time
+  if (timeOk)
+    tftLine(5, TFT_CYAN, "%04d-%02d-%02d %02d:%02d:%02d",
+            gps.date.year(), gps.date.month(), gps.date.day(),
+            gps.time.hour(), gps.time.minute(), gps.time.second());
+  else
+    tftLine(5, TFT_DARKGREY, "UTC --");
+
+  // Row 6: age of the last position update
+  if (gps.location.isValid())
+    tftLine(6, TFT_WHITE, "Fix age %.1f s", gps.location.age() / 1000.0);
+  else
+    tftLine(6, TFT_DARKGREY, "Fix age --");
+
+  // Row 7: mode
+  if (autoMode)
+  {
+    uint32_t el = millis() - lastAutoTx;
+    uint32_t nxt = (el >= AUTO_INTERVAL_MS) ? 0 : (AUTO_INTERVAL_MS - el) / 1000;
+    if (transmission_active)
+      tftLine(7, TFT_GREEN, "AUTO %lus  sending...", (unsigned long)(AUTO_INTERVAL_MS / 1000));
+    else
+      tftLine(7, TFT_GREEN, "AUTO %lus  next in %lus",
+              (unsigned long)(AUTO_INTERVAL_MS / 1000), (unsigned long)nxt);
+  }
+  else
+  {
+    tftLine(7, TFT_YELLOW, "MANUAL  press=send");
+  }
+
+  // Row 8: transmit stats
+  tftLine(8, TFT_WHITE, "TX #%lu  sent:%lu", (unsigned long)lastTxSeq, (unsigned long)txCount);
+
+  // Row 9: receive stats
+  if (hasRx)
+    tftLine(9, TFT_WHITE, "RX %.0fdBm %.1fdB %lus ago",
+            lastRssi, lastSnr, (unsigned long)((millis() - lastRxMs) / 1000));
+  else
+    tftLine(9, TFT_DARKGREY, "RX none yet");
+}
+#endif
 
 /*
   ================== AIRNODE CODE ==================
@@ -110,35 +259,64 @@ bool sendGpsPacket()
 
   transmission_active = true;
   ledFlash();
+  lastTxSeq = p.seq;
   return true;
+}
+
+void handleButton()
+{
+  static bool pressed = false;
+  static bool longHandled = false;
+  static uint32_t pressStart = 0;
+  static uint32_t lastChange = 0;
+
+  bool now = digitalRead(USER_BUTTON) == LOW;
+
+  // debounced edge detection
+  if (now != pressed && millis() - lastChange >= 50)
+  {
+    lastChange = millis();
+    pressed = now;
+
+    if (pressed)
+    {
+      pressStart = millis();
+      longHandled = false;
+    }
+    else if (!longHandled)
+    {
+      // released before the long-press threshold: short press
+      if (sendGpsPacket() && autoMode)
+        lastAutoTx = millis();   // restart the auto timer
+    }
+  }
+
+  // long press: act as soon as the threshold is reached
+  if (pressed && !longHandled && millis() - pressStart >= LONG_PRESS_MS)
+  {
+    longHandled = true;
+    autoMode = !autoMode;
+    if (autoMode)
+      lastAutoTx = millis() - AUTO_INTERVAL_MS;   // first packet goes out right away
+    ledFlash(500);                                // longer flash = mode changed
+    Serial.print(F("[MODE] "));
+    Serial.println(autoMode ? F("AUTO") : F("MANUAL"));
+  }
 }
 
 void handle_GPS()
 {
-  static bool buttonWasPressed = false;
-  static unsigned long lastButtonChange = 0;
+  while (Serial1.available() > 0)
+    gps.encode(Serial1.read());
 
-  // Envoie des données GPS à la librairie TinyGPS++ pour décodage.
-  if (Serial1.available())
-  {
-    while (Serial1.available() > 0)
-    {
-      char c = Serial1.read();
-      // Serial.print(c);
-      gps.encode(c);
-    }
-  }
+  handleButton();
 
-  bool buttonPressed = digitalRead(USER_BUTTON) == LOW;
-  if (buttonPressed != buttonWasPressed &&
-      millis() - lastButtonChange >= 50)
+  // automatic periodic transmission
+  if (autoMode && !transmission_active &&
+      millis() - lastAutoTx >= AUTO_INTERVAL_MS)
   {
-    lastButtonChange = millis();
-    buttonWasPressed = buttonPressed;
-    if (buttonPressed)
-    {
-      sendGpsPacket();
-    }
+    sendGpsPacket();
+    lastAutoTx = millis();   // also on failure, so it retries after one interval
   }
 }
 #endif
@@ -179,9 +357,13 @@ void setup()
   Serial.begin(115200);
   Serial.setTxTimeoutMs(0);
 #ifdef AIR_NODE
-  while (!Serial && millis() < 1500){}
+  while (!Serial && millis() < 1500)
+  {
+  }
 #else
-  while (!Serial && millis() < 5000){}
+  while (!Serial && millis() < 5000)
+  {
+  }
 #endif
   Serial.println();
   Serial.println(F("===== SETUP ============================"));
@@ -241,6 +423,15 @@ void setup()
 
   checkStep("[SX1262] Listening ....... ", radio.startReceive());
 
+#ifdef TFT_USE
+  /*
+    TFT Initialization
+  */
+  tft.init();
+  tft.setRotation(1);
+  tftInitScreen();
+#endif
+
   /*
     Config summary
   */
@@ -282,6 +473,9 @@ void loop()
 #ifdef AIR_NODE
   handle_GPS();
   ledUpdate();
+#ifdef TFT_USE
+  tftUpdate();
+#endif
 #endif
 
   /*
@@ -303,9 +497,12 @@ void loop()
 #ifdef AIR_NODE
     digitalWrite(PA_CTX, LOW);
 #endif
+#ifdef TFT_USE
+    txCount++;
+#endif
     transmission_active = false;
 
-    // Retourne à l'écoute après l'envoi d'un paquet.
+    // Retourne à l'écoute après l'envoi d'un paquet.&
     int state = radio.startReceive();
     if (state != RADIOLIB_ERR_NONE)
       Serial.println(F("[SX1262] Failed to start receiving"));
@@ -333,6 +530,13 @@ void loop()
       }
       else
       {
+#ifdef TFT_USE
+        lastRssi = radio.getRSSI();
+        lastSnr = radio.getSNR();
+        lastRxMs = millis();
+        hasRx = true;
+        rxCount++;
+#endif
         if (Serial)
         {
           Serial.println();
