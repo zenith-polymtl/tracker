@@ -9,5 +9,6 @@
 GpsPacket buildPacket(TinyGPSPlus gps);
 time_t gpsEpoch(TinyGPSPlus gps);
 void printGPSData(const GpsPacket& gpsData);
+void printGpsJson(const GpsPacket& p, float rssi, float snr);
 
 #endif

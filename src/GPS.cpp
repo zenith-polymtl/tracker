@@ -68,3 +68,19 @@ void printGPSData(const GpsPacket& g) {
   Serial.print(" m/s  Course: "); Serial.print(g.course_cdeg / 100.0f, 1);
   Serial.println(" deg");
 }
+
+void printGpsJson(const GpsPacket& p, float rssi, float snr) {
+  Serial.print("{\"seq\":");    Serial.print(p.seq);
+  Serial.print(",\"epoch\":");  Serial.print(p.epoch);
+  Serial.print(",\"lat\":");    Serial.print(p.lat_e7 / 1e7, 7);
+  Serial.print(",\"lon\":");    Serial.print(p.lon_e7 / 1e7, 7);
+  Serial.print(",\"alt\":");    Serial.print(p.alt_cm / 100.0, 1);
+  Serial.print(",\"speed\":");  Serial.print(p.speed_cms / 100.0, 2);
+  Serial.print(",\"course\":"); Serial.print(p.course_cdeg / 100.0, 1);
+  Serial.print(",\"sats\":");   Serial.print(p.sats);
+  Serial.print(",\"hdop\":");   Serial.print(p.hdop_x100 / 100.0, 2);
+  Serial.print(",\"rssi\":");   Serial.print(rssi, 0);
+  Serial.print(",\"snr\":");    Serial.print(snr, 1);
+  Serial.print(",\"flags\":");  Serial.print(p.flags);
+  Serial.println("}");
+}
