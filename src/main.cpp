@@ -2,229 +2,371 @@
 #include <SPI.h>
 #include <RadioLib.h>
 
-#define AIR_NODE
+#include "definitions.h"
+#include "GPS.h"
 
+#define LED_FLASH_MS 150
+
+#define LED_ON HIGH
+#define LED_OFF LOW
+
+/*
+  ================== HELPER FUNCTIONS ==================
+*/
+// Prints "<label>OK" or "<label>FAILED (code N)" and halts on failure
+static void checkStep(const char *label, int state)
+{
+  Serial.print(label);
+  if (state == RADIOLIB_ERR_NONE)
+  {
+    Serial.println("OK");
+    return;
+  }
+  Serial.print("FAILED (code ");
+  Serial.print(state);
+  Serial.println(")");
+  Serial.println("System halted.");
+  Serial.println("==========================================");
+}
+
+static uint32_t ledOffAt = 0;
+
+static void ledFlash(uint32_t ms = LED_FLASH_MS)
+{
+  digitalWrite(LED_PIN, LED_ON);
+  ledOffAt = millis() + ms;
+  if (ledOffAt == 0)
+    ledOffAt = 1; // 0 means "no flash pending"
+}
+
+static void ledUpdate()
+{
+  if (ledOffAt && (int32_t)(millis() - ledOffAt) >= 0)
+  {
+    digitalWrite(LED_PIN, LED_OFF);
+    ledOffAt = 0;
+  }
+}
+
+/*
+  ============= AIRNODE SPECIFIC DEFINE =============
+*/
 #ifdef AIR_NODE
+#include "TinyGPS++.h"
+
 #define GPS_BAUDRATE 115200
+
+TinyGPSPlus gps;
 #endif
 
+/*
+  =================== RADIO DEFINE ===================
+*/
 SX1262 radio = new Module(LORA_NSS, LORA_DIO1, LORA_RST, LORA_BUSY);
 
 // flag to indicate that a packet was received
-volatile bool FLAG_RX = false;
-volatile bool FLAG_TX = false;
+volatile bool FLAG_IRQ = false;
 
-void ISR_TX(void)
+int transmission_state = RADIOLIB_ERR_NONE;
+bool transmission_active = false;
+
+#if defined(ESP8266) || defined(ESP32)
+IRAM_ATTR
+#endif
+void ISR_DIO1(void)
 {
-  // we got a packet, set the flag
-  FLAG_RX = true;
+  FLAG_IRQ = true;
 }
 
-void ISR_RX(void)
+/*
+  ================== AIRNODE CODE ==================
+*/
+#ifdef AIR_NODE
+bool sendGpsPacket()
 {
-  // we sent a packet, set the flag
-  FLAG_TX = true;
+  if (transmission_active)
+  {
+    return false;
+  }
+
+  GpsPacket p = buildPacket(gps);
+
+  Serial.println();
+  Serial.print("===== TX PACKET #");
+  Serial.print(p.seq);
+  Serial.println(" =====================");
+  printGPSData(p);
+  Serial.println("========================================");
+
+  digitalWrite(PA_CTX, HIGH); // TX path
+  transmission_state = radio.startTransmit((uint8_t *)&p, sizeof(p));
+  if (transmission_state != RADIOLIB_ERR_NONE)
+  {
+    digitalWrite(PA_CTX, LOW); // don't leave the FEM in TX mode on failure
+    Serial.print(F("[SX1262] Failed to start transmit, code "));
+    Serial.println(transmission_state);
+    return false;
+  }
+
+  transmission_active = true;
+  ledFlash();
+  return true;
 }
 
+void handle_GPS()
+{
+  static bool buttonWasPressed = false;
+  static unsigned long lastButtonChange = 0;
+
+  // Envoie des données GPS à la librairie TinyGPS++ pour décodage.
+  if (Serial1.available())
+  {
+    while (Serial1.available() > 0)
+    {
+      char c = Serial1.read();
+      // Serial.print(c);
+      gps.encode(c);
+    }
+  }
+
+  bool buttonPressed = digitalRead(USER_BUTTON) == LOW;
+  if (buttonPressed != buttonWasPressed &&
+      millis() - lastButtonChange >= 50)
+  {
+    lastButtonChange = millis();
+    buttonWasPressed = buttonPressed;
+    if (buttonPressed)
+    {
+      sendGpsPacket();
+    }
+  }
+}
+#endif
+
+/*
+  =================== SETUP ===================
+*/
 void setup()
 {
   /*
     IO Initialization
   */
-#ifndef AIR_NODE
-
-#else
+#ifdef AIR_NODE
   pinMode(VEXT_CTRL, OUTPUT);
-  digitalWrite(VEXT_CTRL, HIGH);   // power the GNSS
+  digitalWrite(VEXT_CTRL, HIGH); // power the GNSS and TFT module
   delay(100);
   pinMode(GNSS_RST, OUTPUT);
   digitalWrite(GNSS_RST, HIGH);
+  pinMode(USER_BUTTON, INPUT_PULLUP);
+
+  // LoRa PA
+  pinMode(PA_CSD, OUTPUT);
+  digitalWrite(PA_CSD, HIGH); // wake the FEM (it's pulled down by default)
+  pinMode(PA_CTX, OUTPUT);
+  digitalWrite(PA_CTX, LOW); // start in RX/LNA mode
+
+  // LED
+  pinMode(LED_PIN, OUTPUT);
+  digitalWrite(LED_PIN, LED_OFF);
 #endif
 
-  /*
-    Serial Initialization
-  */
+/*
+  Serial Initialization
+*/
+#if defined(ARDUINO_ARCH_ESP32)
+  Serial.setTxBufferSize(2048);
+#endif
   Serial.begin(115200);
-
-  while (!Serial)
-  {
-  }
-  Serial.println("\n==============================");
-  Serial.println("\nSetup Start.");
+  Serial.setTxTimeoutMs(0);
+#ifdef AIR_NODE
+  while (!Serial && millis() < 1500){}
+#else
+  while (!Serial && millis() < 5000){}
+#endif
+  Serial.println();
+  Serial.println(F("===== SETUP ============================"));
+#ifdef AIR_NODE
+  Serial.println(F("Role: AIR NODE (GPS transmitter)"));
+#else
+  Serial.println(F("Role: GROUND NODE (receiver)"));
+#endif
 
 #ifdef AIR_NODE
   Serial1.begin(GPS_BAUDRATE, SERIAL_8N1, GNSS_RX, GNSS_TX);
-  Serial.print("[GPS] Serial started at ");
+  Serial.print(F("[GPS]    UART @ "));
   Serial.print(GPS_BAUDRATE);
-  Serial.println(" bauds.");
+  Serial.print(F(" baud  RX: "));
+  Serial.print(GNSS_RX);
+  Serial.print(F("  TX: "));
+  Serial.println(GNSS_TX);
 #endif
 
   /*
     SPI Initialization
   */
+#if defined(ARDUINO_ARCH_SAMD)
+  SPI.begin();
+#else
   SPI.begin(LORA_SCK, LORA_MISO, LORA_MOSI, LORA_NSS);
+#endif
+  Serial.println(F("[SPI]    Initialized"));
 
   /*
     Radio Initialization
   */
-  Serial.print(F("[SX1262] Initializing ... "));
-
   ConfigLoRa_t config;
   config.frequency = 910.7;
   config.bandwidth = 125.0;
   config.spreadingFactor = 9;
   config.codingRate = 5;
   config.syncWord = RADIOLIB_LORA_SYNC_WORD_PRIVATE;
-  config.power = 5;
+  config.power = 22;
   config.preambleLength = 12;
 
   // Must be before begin().
   radio.tcxoVoltage = 1.8;
 
-  int state = radio.begin(config);
-  if (state == RADIOLIB_ERR_NONE) Serial.println(F("success!"));
-  else
-  {
-    Serial.print(F("failed, code "));
-    Serial.println(state);
-    while (true)
-    {
-      delay(10);
-    }
-  }
+  checkStep("[SX1262] Init ............ ", radio.begin(config));
+  checkStep("[SX1262] TCXO ............ ", radio.setTCXO(1.8, 3840));
 
-  // Le module Heltec Wireless Tracker V2 est équipé d'un RF Switch.
   radio.setDio2AsRfSwitch(true);
-  
-  radio.explicitHeader();
-  radio.setPacketReceivedAction(ISR_RX);
-  radio.setPacketSentAction(ISR_TX);
 
-  // start listening for LoRa packets
-  Serial.print(F("[SX1262] Starting to listen ... "));
-  state = radio.startReceive();
-  if (state == RADIOLIB_ERR_NONE)Serial.println(F("success!"));
-  else
-  {
-    Serial.print(F("failed, code "));
-    Serial.println(state);
-    while (true)
-    {
-      delay(10);
-    }
-  }
-
-
-}
-
-#ifdef AIR_NODE
-void handle_GPS(){
-  static char gps_buffer[128];
-  static uint8_t index = 0;
-  if(Serial1.available()){
-    while(Serial1.available() > 0){
-      char c = Serial1.read();
-      Serial.print(c);
-      gps_buffer[index++] = c;
-
-      if(c == '\n'){
-        gps_buffer[index-1] = '\0';
-        gps_buffer[index] = '\0';
-
-        // Split the incomming data at the commas.
-        char * data[20];
-        int i = 0;
-        data[i] = strtok(gps_buffer, ",");
-        while (data[i] != NULL && i < 20) {
-          data[++i] = strtok(NULL, ",");
-        }
-
-        // Recommended Minimum Specific GPS/Transit Data (GNRMC) sentence
-        if (data[0] != NULL && strcmp(data[0], "$GNRMC") == 0){
-          // Get lat long data from the GNRMC sentence
-          if (data[3] != NULL && data[5] != NULL){
-            float lat = atof(data[3]);
-            float lon = atof(data[5]);
-
-            Serial.print("[GPS] Latitude: ");
-            Serial.print(data[3]);
-            Serial.print(" ");
-            Serial.println(data[4]);
-
-            Serial.print("[GPS] Longitude: ");
-            Serial.print(data[5]);
-            Serial.print(" ");
-            Serial.println(data[6]);
-          }
-        }
-
-
-        index = 0;
-      }
-    }
-  }
-}
+#if defined(ARDUINO_ARCH_SAMD)
+  radio.setRfSwitchPins(LORA_RXEN, RADIOLIB_NC);
 #endif
 
+  radio.setCurrentLimit(140.0); // mA
+  radio.explicitHeader();
+  radio.setDio1Action(ISR_DIO1);
+
+  checkStep("[SX1262] Listening ....... ", radio.startReceive());
+
+  /*
+    Config summary
+  */
+  Serial.println("------------------------------------------");
+  Serial.print("Freq: ");
+  Serial.print(config.frequency, 1);
+  Serial.print(" MHz  BW: ");
+  Serial.print(config.bandwidth, 1);
+  Serial.println(" kHz");
+
+  Serial.print("SF: ");
+  Serial.print(config.spreadingFactor);
+  Serial.print("  CR: 4/");
+  Serial.print(config.codingRate);
+  Serial.print("  Preamble: ");
+  Serial.println(config.preambleLength);
+
+  Serial.print("Power: ");
+  Serial.print(config.power);
+  Serial.print(" dBm  Sync: 0x");
+  Serial.print(config.syncWord, HEX);
+  Serial.print("  TCXO: ");
+  Serial.print(radio.tcxoVoltage, 1);
+  Serial.println(" V");
+
+  Serial.print("Packet size: ");
+  Serial.print(sizeof(GpsPacket));
+  Serial.println(" B");
+
+  Serial.println("===== SETUP COMPLETE ===================");
+  Serial.println();
+}
 
 void loop()
 {
-
+  /*
+      =============== GPS ================
+  */
 #ifdef AIR_NODE
   handle_GPS();
+  ledUpdate();
 #endif
 
-  // check if the flag is set
-  if (FLAG_RX)
+  /*
+      ================ TX ================
+  */
+  if (FLAG_IRQ && transmission_active)
   {
-    // reset flag
-    FLAG_RX = false;
+    // reset flag.
+    FLAG_IRQ = false;
 
-    // you can read received data as an Arduino String
-    String str;
-    int state = radio.readData(str);
-
-    // you can also read received data as byte array
-    /*
-      byte byteArr[8];
-      int numBytes = radio.getPacketLength();
-      int state = radio.readData(byteArr, numBytes);
-    */
-
-    if (state == RADIOLIB_ERR_NONE)
+    if (transmission_state != RADIOLIB_ERR_NONE)
     {
-      // packet was successfully received
-      Serial.println(F("[SX1262] Received packet!"));
-
-      // print data of the packet
-      Serial.print(F("[SX1262] Data:\t\t"));
-      Serial.println(str);
-
-      // print RSSI (Received Signal Strength Indicator)
-      Serial.print(F("[SX1262] RSSI:\t\t"));
-      Serial.print(radio.getRSSI());
-      Serial.println(F(" dBm"));
-
-      // print SNR (Signal-to-Noise Ratio)
-      Serial.print(F("[SX1262] SNR:\t\t"));
-      Serial.print(radio.getSNR());
-      Serial.println(F(" dB"));
-
-      // print frequency error
-      Serial.print(F("[SX1262] Frequency error:\t"));
-      Serial.print(radio.getFrequencyError());
-      Serial.println(F(" Hz"));
+      Serial.print(F("[SX1262] Failed to transmit packet, code "));
+      Serial.println(transmission_state);
     }
-    else if (state == RADIOLIB_ERR_CRC_MISMATCH)
+
+    // finish the transmission process.
+    radio.finishTransmit();
+#ifdef AIR_NODE
+    digitalWrite(PA_CTX, LOW);
+#endif
+    transmission_active = false;
+
+    // Retourne à l'écoute après l'envoi d'un paquet.
+    int state = radio.startReceive();
+    if (state != RADIOLIB_ERR_NONE)
+      Serial.println(F("[SX1262] Failed to start receiving"));
+  }
+
+  /*
+      ================ RX ================
+  */
+  else if (FLAG_IRQ && !transmission_active)
+  {
+    // reset flag.
+    FLAG_IRQ = false;
+
+    size_t n = radio.getPacketLength();
+
+    if (n == sizeof(GpsPacket))
     {
-      // packet was received, but is malformed
-      Serial.println(F("CRC error!"));
+      GpsPacket p;
+      int state = radio.readData((uint8_t *)&p, sizeof(p));
+
+      if (state != RADIOLIB_ERR_NONE)
+      {
+        Serial.print(F("[SX1262] Failed to read GPS packet, code "));
+        Serial.println(state);
+      }
+      else
+      {
+        if (Serial)
+        {
+          Serial.println();
+          Serial.print(F("===== GPS PACKET #"));
+          Serial.print(p.seq);
+          Serial.println(F(" ====================="));
+
+          Serial.print(F("Len: "));
+          Serial.print(n);
+          Serial.print(F(" B  RSSI: "));
+          Serial.print(radio.getRSSI());
+          Serial.print(F(" dBm  SNR: "));
+          Serial.print(radio.getSNR());
+          Serial.print(F(" dB  FErr: "));
+          Serial.print(radio.getFrequencyError());
+          Serial.println(F(" Hz"));
+          Serial.println(F("------------------------------------------"));
+
+          printGPSData(p);
+
+          printGpsJson(p, radio.getRSSI(), radio.getSNR());
+        }
+      }
+    }
+    else if (n > 0 && n <= 64)
+    {
+      uint8_t data[64];
+      int state = radio.readData(data, n);
+      Serial.print(F("[SX1262] Non-GPS packet read, code "));
+      Serial.println(state);
     }
     else
     {
-      // some other error occurred
-      Serial.print(F("failed, code "));
-      Serial.println(state);
+      Serial.println(F("[SX1262] Invalid packet length"));
     }
   }
 }
